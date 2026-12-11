@@ -170,8 +170,9 @@ character(len=*), parameter :: source = 'assim_tools_mod.pf.f90'
 !      pf_resample_neff -> An ob (or bin) is resampled, and its merges done, only if the
 !                 effective ensemble size of its tempered weights is below
 !                 pf_resample_neff*Ne. Default 1.0: always, unless the weights are
-!                 exactly uniform; 0.98 restores the earlier rule (merges skipped
-!                 for nearly uniform weights)
+!                 uniform (to within roundoff); 0.98 restores the earlier rule
+!                 (merges skipped for nearly uniform weights). An ob with no
+!                 tempering left (beta_y = 0) is never resampled or merged.
 !      pf_cache_close -> Keep each ob's close-variable lists and localization factors
 !                 across tempering iterations, and its log-weight increments between
 !                 the regularization and update passes (faster; uses memory of about
@@ -1374,7 +1375,10 @@ ITERATIONS: do iter = 1,maxiter
               d = d - minval(d)
               pf_sw = exp( -d )
               pf_sw = pf_sw / sum(pf_sw)
-              if (1.0_r8 < ens_size * pf_resample_neff * sum(pf_sw*pf_sw) ) then
+              ! No draw for an ob with no tempering left (beta_y = 0: uniform
+              ! weights); the Neff test allows for roundoff in sum(pf_sw**2)
+              if (beta_y(owners_index) > 0.0_r8 .and. 1.0_r8/sum(pf_sw*pf_sw) < &
+                  ens_size * pf_resample_neff * (1.0_r8 - 1.0e-12_r8) ) then
                  call pf_sample(pf_sw, ens_size, indx)
               else
                  indx = 0
@@ -1415,7 +1419,8 @@ ITERATIONS: do iter = 1,maxiter
                        d = d - minval(d)
                        pf_sw = exp( -d )
                        pf_sw = pf_sw / sum(pf_sw)
-                       if (1.0_r8 < ens_size * pf_resample_neff * sum(pf_sw*pf_sw) ) then
+                       if (1.0_r8/sum(pf_sw*pf_sw) < &
+                           ens_size * pf_resample_neff * (1.0_r8 - 1.0e-12_r8) ) then
                           call pf_sample(pf_sw, ens_size, indx)
                        else
                           indx = 0
@@ -1556,8 +1561,12 @@ ITERATIONS: do iter = 1,maxiter
           pf_sw = exp( -d )
           pf_sw = pf_sw / sum(pf_sw)
 
-          ! Skip re-sampling when the weights are nearly uniform
-          if (1.0_r8 < ens_size * pf_resample_neff * sum(pf_sw*pf_sw) ) then
+          ! Skip re-sampling when the weights are (nearly, with pf_resample_neff
+          ! < 1) uniform, and always for an ob with no tempering left (beta_y = 0:
+          ! uniform weights; else roundoff in sum(pf_sw**2) could pass the test and
+          ! the identity draw would merge states back toward the pass-start prior)
+          if (beta_y(owners_index) > 0.0_r8 .and. 1.0_r8/sum(pf_sw*pf_sw) < &
+              ens_size * pf_resample_neff * (1.0_r8 - 1.0e-12_r8) ) then
             call pf_sample(pf_sw, ens_size, indx)
           else
             indx = 0
@@ -2016,8 +2025,13 @@ ITERATIONS: do iter = 1,maxiter
            
             if (sum(ens_handle%copies(1:ens_size,state_index))/ens_size .ne. ens_mean) then
 
-               ens_var = sum( wo * ( ens_init(1:ens_size,state_index) - ens_mean )**2 ) &
-                          / ( 1.0_r8 - sum(wo**2) )
+               ! (weights on a single particle: zero variance, not 0/0)
+               if (1.0_r8 - sum(wo**2) > small) then
+                  ens_var = sum( wo * ( ens_init(1:ens_size,state_index) - ens_mean )**2 ) &
+                             / ( 1.0_r8 - sum(wo**2) )
+               else
+                  ens_var = 0.0_r8
+               end if
                
                ! Sample from original prior
                d = ens_init(indx,state_index)
@@ -2240,8 +2254,13 @@ ITERATIONS: do iter = 1,maxiter
 
             if (sum(obs_ens_handle%copies(1:ens_size,obs_index))/ens_size .ne. ens_mean) then
 
-               ens_var = sum( wo * ( obs_ens_init(1:ens_size,obs_index) - ens_mean )**2 ) &
-                          / ( 1.0_r8 - sum(wo**2) )
+               ! (weights on a single particle: zero variance, not 0/0)
+               if (1.0_r8 - sum(wo**2) > small) then
+                  ens_var = sum( wo * ( obs_ens_init(1:ens_size,obs_index) - ens_mean )**2 ) &
+                             / ( 1.0_r8 - sum(wo**2) )
+               else
+                  ens_var = 0.0_r8
+               end if
 
                ! Sample from original prior
                d = obs_ens_init(indx,obs_index)
@@ -2337,7 +2356,8 @@ ITERATIONS: do iter = 1,maxiter
             d = d - minval(d)
             pf_sw = exp( -d )
             pf_sw = pf_sw / sum(pf_sw)
-            if (1.0_r8 < ens_size * pf_resample_neff * sum(pf_sw*pf_sw) ) then
+            if (1.0_r8/sum(pf_sw*pf_sw) < &
+                ens_size * pf_resample_neff * (1.0_r8 - 1.0e-12_r8) ) then
                call pf_sample(pf_sw, ens_size, indx)
             else
                indx = 0
@@ -2392,8 +2412,13 @@ ITERATIONS: do iter = 1,maxiter
              wo = wo/sum(wo)
              ens_mean = sum( wo * ens_init(1:ens_size,state_index) )
              if (sum(ens_handle%copies(1:ens_size,state_index))/ens_size == ens_mean) cycle BIN_STATE
-             ens_var = sum( wo * ( ens_init(1:ens_size,state_index) - ens_mean )**2 ) &
-                        / ( 1.0_r8 - sum(wo**2) )
+             ! (weights on a single particle: zero variance, not 0/0)
+             if (1.0_r8 - sum(wo**2) > small) then
+                ens_var = sum( wo * ( ens_init(1:ens_size,state_index) - ens_mean )**2 ) &
+                           / ( 1.0_r8 - sum(wo**2) )
+             else
+                ens_var = 0.0_r8
+             end if
              d = ens_init(indx,state_index)
              if (pf_merge == 1) then
                 call pf_update_qm(ens_handle%copies(1:ens_size,state_index), ens_mean, ens_var, &
@@ -2447,8 +2472,13 @@ ITERATIONS: do iter = 1,maxiter
              wo = wo/sum(wo)
              ens_mean = sum( wo * obs_ens_init(1:ens_size,obs_index) )
              if (sum(obs_ens_handle%copies(1:ens_size,obs_index))/ens_size == ens_mean) cycle BIN_OBS
-             ens_var = sum( wo * ( obs_ens_init(1:ens_size,obs_index) - ens_mean )**2 ) &
-                        / ( 1.0_r8 - sum(wo**2) )
+             ! (weights on a single particle: zero variance, not 0/0)
+             if (1.0_r8 - sum(wo**2) > small) then
+                ens_var = sum( wo * ( obs_ens_init(1:ens_size,obs_index) - ens_mean )**2 ) &
+                           / ( 1.0_r8 - sum(wo**2) )
+             else
+                ens_var = 0.0_r8
+             end if
              d = obs_ens_init(indx,obs_index)
              if (pf_merge == 1) then
                 call pf_update_qm(obs_ens_handle%copies(1:ens_size,obs_index), ens_mean, ens_var, &
@@ -3840,7 +3870,7 @@ sd = sqrt(sum((xa - mu)**2)/(Ne_r8 - 1.0_r8))
 if (pf_abs_floors) then
    tol_p = 1.0e-12_r8
 else
-   tol_p = 1.0e-12_r8*max(abs(mu), tiny(1.0_r8))
+   tol_p = 1.0e-12_r8*max(abs(mu), sig_t, tiny(1.0_r8))
 end if
 if (sd <= tol_p) then
    xa = ens_s
