@@ -12,6 +12,7 @@ are those in `assim_tools_mod.pf.f90`.
 [`pf_nmoments`](#pf_nmoments) · [`pf_qm_moments`](#pf_qm_moments) ·
 [`pf_abs_floors`](#pf_abs_floors) ·
 [`pf_bin_rho`](#pf_bin_rho) · [`pf_cache_close`](#pf_cache_close) ·
+[`pf_recompute_hx`](#pf_recompute_hx) ·
 [`pf_seed`](#pf_seed) · [`pf_resample_neff`](#pf_resample_neff) · [`pf_diag`](#pf_diag) ·
 [`pf_gather_mb`](#pf_gather_mb) · [`pf_profile`](#pf_profile) ·
 [`pf_enkf_hybrid`](#pf_enkf_hybrid) · [`min_residual`](#min_residual) ·
@@ -142,6 +143,28 @@ passes. This makes passes cheaper. It costs memory of about $N_e$ reals per
 observation-variable pair on each task. It is turned off automatically with
 adaptive localization or localization diagnostics.
 
+### `pf_recompute_hx`
+**logical, default `.false.`**
+
+After each pass, replace the observation priors of the next pass by the
+forward operators applied to the updated state, instead of carrying the
+obs-space particles merged by the LPF. An observation whose forward operator
+fails for any member keeps its merged values. Off, the results are
+bit-identical to the code without the option.
+
+Tests (December 2026):
+- Lorenz 96 ($N_e = 80$, matched seeds): identity obs, `pf_maxiter` 2 and 3,
+  32 seeds: prior and posterior RMSE and spread unchanged within seed noise.
+  $x^2$ obs, `pf_maxiter` 3, `frac_neff` 0.1, 8 seeds: RMSE not significantly
+  different, spread about 0.1 lower.
+- bgrid (wind soundings, before any merge): the recomputed values equal the
+  filter's own prior expected values exactly for U and V obs. With the option,
+  the tempered weights stay sharper after each pass, so a cycle takes about
+  twice as many passes (16–20 instead of about 10 at `frac_neff` 0.8).
+  The unobserved temperature is then merged many more times; it left the
+  physical range after 42 h (cycle 8) and the run later blew up. Cap
+  `pf_maxiter` when using this option, and watch unobserved variables.
+
 ### `pf_seed`
 **integer, default `0`**
 
@@ -154,7 +177,7 @@ realizations of the same experiment.
 An observation (or bin) is resampled, and its merges done, only when the
 effective ensemble size of its tempered weights is below
 `pf_resample_neff` × $N_e$.
-- `1.0`: always, unless the weights are exactly uniform.
+- `1.0`: always, unless the weights are uniform (to within roundoff).
 - `0.98`: the earlier rule, which skips resampling and merges when the weights
   are nearly uniform; nearby variables then only accumulate the observation's
   weights.
@@ -172,6 +195,17 @@ Always merging was tested on bgrid with 3000 soundings (about 48,000 obs per
 Always merging was not worse beyond seed noise in any variable, and with the
 broader likelihoods it lowered the u error in all three seeds. It took about
 7% longer to run.
+
+An observation with no tempering left in a pass ($\beta = 0$, so uniform
+weights) is never resampled or merged, whatever `pf_resample_neff` is. The test
+is $1/\sum w_i^2 \lt$ `pf_resample_neff` × $N_e (1 - 10^{-12})$, so rounding in
+$\sum w_i^2$ for exactly uniform weights cannot pass it. Before December 2026,
+with `1.0` and `pf_maxiter` ≥ 2, such an observation could pass by rounding;
+the identity draw then pulled nearby variables back toward their pass-start
+particles, and without the batched exchanges only the owning task did so.
+`0.98` and single-pass runs were not affected (bit-identical). On Lorenz 96
+(identity obs, $N_e = 80$, 32 seeds, `pf_maxiter` 2 and 20) the fix changed
+prior and posterior RMSE and spread by less than one standard error.
 
 ### `pf_diag`
 **logical, default `.false.`**

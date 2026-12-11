@@ -96,6 +96,9 @@ cycle runs:
    ([section 4](#4-kddm)).
 3. **Repeat** from the updated particles until every observation's residual
    is used up, or `pf_maxiter` passes have run.
+   The observation priors of the next pass are the merged obs-space
+   particles, or, with [`pf_recompute_hx`](namelist.md#pf_recompute_hx), the
+   forward operators applied to the updated state.
 
 With `pf_maxiter = 1` the filter makes a single pass: $\beta$ still prevents
 weight collapse, but any remaining residual is dropped. The log line
@@ -110,8 +113,9 @@ For each observation, in sequence order:
    observation's own tempered, localized weights. Particles that survive keep
    their index, and the duplicates fill the vacated slots in random order.
    Resampling, and the merges that follow it, are skipped only when the
-   weights are exactly uniform. An earlier rule also skipped them when the
-   weights were nearly uniform ($N_\text{eff} \gt  0.98~N_e$), so that nearby
+   weights are uniform (to within roundoff), and always for an observation
+   with no tempering left in this pass ($\beta = 0$). An earlier rule also
+   skipped them when the weights were nearly uniform ($N_\text{eff} \gt  0.98~N_e$), so that nearby
    variables only accumulated the observation's weights, with no merge; set
    [`pf_resample_neff`](namelist.md#pf_resample_neff) to 0.98 to restore it.
 2. **Weight each nearby variable.** Every state variable and observation prior
