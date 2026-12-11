@@ -63,7 +63,7 @@ use         location_mod, only : location_type, get_close_type, query_location, 
 
 use ensemble_manager_mod, only : ensemble_type, get_my_num_vars, get_my_vars,             &
                                  compute_copy_mean_var, get_var_owner_index,              &
-                                 map_pe_to_task
+                                 map_pe_to_task, copies_in_window
 
 use mpi_utilities_mod,    only : my_task_id, broadcast_send, broadcast_recv,              &
                                  sum_across_tasks, task_count, start_mpi_timer,           &
@@ -81,7 +81,12 @@ use assim_model_mod,      only : get_state_meta_data,                           
                                  get_close_obs,         get_close_state,                  &
                                  convert_vertical_obs,  convert_vertical_state
 
-use distributed_state_mod, only : create_mean_window, free_mean_window
+use distributed_state_mod, only : create_mean_window, free_mean_window,                  &
+                                  create_state_window, free_state_window
+
+use window_mod,           only : current_win, data_count
+
+use forward_operator_mod, only : get_expected_obs_distrib_state
 
 use quality_control_mod, only : good_dart_qc, DARTQC_FAILED_VERT_CONVERT
 
@@ -179,6 +184,10 @@ character(len=*), parameter :: source = 'assim_tools_mod.pf.f90'
 !                 ens_size reals per ob-variable pair on each task), and each bin's
 !                 close lists and localization factors for its merge. Not used with
 !                 adaptive localization or localization diagnostics.
+!      pf_recompute_hx -> After each PF iteration, replace the obs-space ensemble
+!                 by the forward operators applied to the updated state (instead
+!                 of carrying the obs-space values updated by the PF). The default
+!                 is .false.
 !      pf_merge -> How resampled and current particles are merged: 0 fits
 !                 pf_nmoments moments (Cornish-Fisher, pf_update); 1 maps the
 !                 ranks of the blend onto quantiles of the weighted posterior
@@ -228,6 +237,7 @@ real(r8) :: min_residual                    = 0.0_r8
 integer  :: pf_maxiter                      = 1
 real(r8) :: pf_kf_rtps_coeff                = 0.0_r8
 integer  :: pf_nmoments                     = 4
+logical  :: pf_recompute_hx                 = .false.
 integer  :: pf_seed                         = 0
 real(r8) :: pf_resample_neff                = 1.0_r8    ! resample (and merge) an ob only if Neff < pf_resample_neff*Ne
 logical  :: pf_cache_close                  = .true.
@@ -299,6 +309,7 @@ namelist / assim_tools_nml / filter_kind, cutoff, sort_obs_inc, &
    pf_kddm, frac_neff, pf_alpha, bw_factor, pf_enkf_hybrid,                &
    min_residual, pf_maxiter, pf_kf_rtps_coeff, pf_nmoments, pf_seed, pf_resample_neff,       &
    pf_cache_close, pf_merge, pf_qm_moments, pf_abs_floors, pf_bin_rho,     &
+   pf_recompute_hx,                                                        &
    pf_diag, pf_profile, pf_gather_mb,                                      &
    output_localization_diagnostics, localization_diagnostics_file,         &
    special_localization_obs_types, special_localization_cutoffs,           &
@@ -2570,6 +2581,10 @@ if (filter_kind == 9 .and. pf_kddm > 0 ) then
    endif
 
 endif ! KDDM
+
+! Obs-space ensemble from the forward operators on the updated state
+if (filter_kind == 9 .and. pf_recompute_hx) &
+   call recompute_obs_ens(ens_handle, obs_ens_handle, obs_seq, keys, ens_size, OBS_GLOBAL_QC_COPY)
 
 ! Perform RTPS step for hybrid. For hybrid PF-EAKF the last iteration switches to EAKF (filter_kind=1)
 if (filter_kind == 1 .and. .not. local_varying_ss_inflate) then
@@ -5621,6 +5636,49 @@ end if
 
 end subroutine pf_kddm_update
 
+
+
+!-------------------------------------------------------------
+!> Replace the obs-space ensemble of the obs this task owns (good DART QC)
+!> by the forward operators applied to the current state ensemble, as the
+!> distributed-state forward operators in filter do. Collective (state
+!> window). The window bookkeeping of the mean window that is open during
+!> filter_assim is restored afterwards. An ob whose forward operator fails
+!> for any member keeps its current values.
+
+subroutine recompute_obs_ens(ens_handle, obs_ens_handle, obs_seq, keys, ens_size, OBS_GLOBAL_QC_COPY)
+
+type(ensemble_type),     intent(inout) :: ens_handle, obs_ens_handle
+type(obs_sequence_type), intent(in)    :: obs_seq
+integer,                 intent(in)    :: keys(:), ens_size, OBS_GLOBAL_QC_COPY
+
+integer,  allocatable :: istatus(:), copy_indices(:)
+real(r8), allocatable :: expected_obs(:)
+type(time_type) :: dummy_time
+logical  :: assimilate_this_ob, evaluate_this_ob
+integer  :: n, j, k, saved_win, saved_count
+
+saved_win   = current_win
+saved_count = data_count
+
+n = copies_in_window(ens_handle)
+allocate(istatus(n), copy_indices(n), expected_obs(n))
+copy_indices = [(k, k = 1, n)]
+
+call create_state_window(ens_handle)
+do j = 1, obs_ens_handle%my_num_vars
+   if (.not. good_dart_qc(nint(obs_ens_handle%copies(OBS_GLOBAL_QC_COPY, j)))) cycle
+   expected_obs = MISSING_R8
+   call get_expected_obs_distrib_state(obs_seq, [keys(obs_ens_handle%my_vars(j))], dummy_time, &
+        .false., istatus, assimilate_this_ob, evaluate_this_ob, ens_handle, n, copy_indices, expected_obs)
+   if (all(istatus(1:ens_size) == 0)) obs_ens_handle%copies(1:ens_size, j) = expected_obs(1:ens_size)
+end do
+call free_state_window(ens_handle)
+
+current_win = saved_win
+data_count  = saved_count
+
+end subroutine recompute_obs_ens
 
 
 !> @}
