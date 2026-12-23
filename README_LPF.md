@@ -70,7 +70,7 @@ cycle. Set `pf_diag = .true.` to also print the tempering diagnostics.
 flowchart TD
     A["Prior particles<br/>(state and obs space)"] --> B
     B["<b>1. Regularization pass</b><br/>localized weights of every obs;<br/>tempering coefficient β per variable"] --> C
-    C["<b>2. Update pass</b>, obs by obs<br/>resample at the obs;<br/>merge with weight β·ρ at each nearby variable"] --> D
+    C["<b>2. Update pass</b>, obs by obs<br/>resample at the obs;<br/>merge with share s·ρ at each nearby variable"] --> D
     D["<b>3. KDDM</b> (optional)"] --> E
     E{"All tempering used<br/>or pf_maxiter reached?"}
     E -- "no: next pass" --> B

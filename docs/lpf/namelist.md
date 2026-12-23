@@ -11,6 +11,7 @@ are those in `assim_tools_mod.pf.f90`.
 [`pf_kddm`](#pf_kddm) · [`bw_factor`](#bw_factor) · [`pf_merge`](#pf_merge) ·
 [`pf_nmoments`](#pf_nmoments) · [`pf_qm_moments`](#pf_qm_moments) ·
 [`pf_abs_floors`](#pf_abs_floors) ·
+[`pf_share_form`](#pf_share_form) · [`pf_share_shrink`](#pf_share_shrink) ·
 [`pf_bin_rho`](#pf_bin_rho) · [`pf_cache_close`](#pf_cache_close) ·
 [`pf_recompute_hx`](#pf_recompute_hx) ·
 [`pf_seed`](#pf_seed) · [`pf_resample_neff`](#pf_resample_neff) · [`pf_diag`](#pf_diag) ·
@@ -121,6 +122,30 @@ floor, skewness/kurtosis gates):
   stratospheric moisture mixing ratios in kg/kg) get their spread inflated
   toward `1e-6` at every merge, which compounds over cycles. Found in the GSI
   port, where tropospheric ozone grew tenfold within a few hourly cycles.
+
+### `pf_share_form`
+**integer, default `1`**
+
+Share of the resampled particles in the merges, before the factor of
+`pf_share_shrink`
+([how it works](algorithm.md#the-share-of-the-resampled-particles)):
+- `1`: the localization coefficient $\rho$, for variables with tempering left.
+- `0`: $\beta\rho$, as before December 2026.
+
+`pf_share_form = 0` with `pf_share_shrink = 0` reproduces the results of earlier
+versions.
+
+### `pf_share_shrink`
+**integer, default `1`**
+
+- `1`: multiply the share by a factor $s$ in [0, 1], one per merge, that accounts
+  for the sampling error of the change the merge makes. No tuning parameter.
+- `0`: off ($s = 1$).
+
+The mean factor of each pass is printed with `pf_diag = .true.`
+(`PFDIAG share`). With both defaults the ensemble keeps less spread than with
+the old share, so `cutoff` and `frac_neff` tuned with earlier versions may need
+retuning ([tuning](tuning.md#share-of-the-resampled-particles)).
 
 ### `pf_bin_rho`
 **real, default `0.0` (off)**

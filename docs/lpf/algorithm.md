@@ -123,12 +123,14 @@ For each observation, in sequence order:
    its running sum. It forms its posterior weights $\exp(-\beta \ell_i)$ and
    the weighted posterior mean $\bar x$ and variance from its prior particles.
 3. **Merge.** The resampled particles $x^s$ (the variable's prior values at the
-   drawn indices) are blended with its current particles $x$, using the
-   tempered localization coefficient:
+   drawn indices) are blended with its current particles $x$, with share $c$:
 
    ```math
-   x_i^{\mathrm{blend}} = \bar{x} + \beta\rho\,\left(x_i^{s} - \bar{x}\right) + \left(1 - \beta\rho\right)\left(x_i - \bar{x}\right)
+   x_i^{\mathrm{blend}} = \bar{x} + c\,\left(x_i^{s} - \bar{x}\right) + \left(1 - c\right)\left(x_i - \bar{x}\right), \qquad c = s\,\rho
    ```
+
+   Variables with no tempering left in this pass ($\beta = 0$) are not merged.
+   The factor $s$ is described [below](#the-share-of-the-resampled-particles).
 
    The blend is then adjusted to the weighted posterior by one of two methods
    (`pf_merge`):
@@ -151,6 +153,35 @@ For each observation, in sequence order:
 So a variable at the observation ($\beta\rho \to 1$) is replaced by the
 resampled particles. A distant one ($\rho \to 0$) keeps its own particles, and
 the merge then only adjusts their moments to the localized posterior.
+
+### The share of the resampled particles
+
+The resampled particles are drawn from the observation's *tempered* weights, so
+they already contain $\beta$. The share is therefore the localization
+coefficient $\rho$ ([`pf_share_form`](namelist.md#pf_share_form) `= 1`). Before
+December 2026 it was $\beta\rho$, which counted the tempering twice and merged
+too little of the resampled particles.
+
+The merge changes how each variable depends on the observation, and part of that
+change is sampling error. With
+[`pf_share_shrink`](namelist.md#pf_share_shrink) `= 1` the share is multiplied by a
+factor $s \in [0, 1]$, one per merge. For each variable $k$ that the merge
+touches, let $D_k$ be the correlation with the observation under the
+observation's tempered weights (particles at the start of the pass) minus the
+correlation in the current particles, and $\tau_k^2$ the sampling variance of
+$D_k$ (delta method, `pf_dep_row`). The factor is the multiple of the change
+with the smallest expected squared error:
+
+```math
+s = \frac{\max\left(\sum_k \rho_k (D_k^2 - \tau_k^2),\ 0\right)}{\sum_k \rho_k D_k^2}
+```
+
+It has no tuning parameter, and $s \to 1$ as $N_e$ grows. The sums run over the
+state variables on all tasks (`pf_share_factor`), in fixed-point arithmetic, so
+$s$ does not depend on how the state is distributed. The factor needs the
+observation's current particles, so in the last pass, where the merges of the
+observation priors are otherwise skipped, each observation's particles are still
+merged until its own merge is done (with bins: until the merge of its bin).
 
 ## 4. KDDM
 

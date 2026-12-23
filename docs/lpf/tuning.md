@@ -9,6 +9,7 @@
 - [Localization cutoff](#localization-cutoff)
 - [Binning](#binning)
 - [KDDM and the merge](#kddm-and-the-merge)
+- [Share of the resampled particles](#share-of-the-resampled-particles)
 - [Cost](#cost)
 
 The results below come from two test systems:
@@ -18,7 +19,10 @@ The results below come from two test systems:
   runs scored over days 60–120.
 
 Unless stated otherwise, the bgrid runs use the code in this branch with
-$N_e = 80$, `cutoff = 0.5` and `frac_neff = 0.8`. Your system will differ, so
+$N_e = 80$, `cutoff = 0.5` and `frac_neff = 0.8`. Except in
+[Share of the resampled particles](#share-of-the-resampled-particles), they
+used the merge share from before December 2026 (`pf_share_form = 0`,
+`pf_share_shrink = 0`). Your system will differ, so
 use them as a guide to which knobs matter, not as settings to copy.
 
 ## Starting point
@@ -147,6 +151,34 @@ co-located observations. Binning removes most of the repeated merges.
   reliability. With aggressive single-pass settings (`frac_neff` about 0.2)
   it prefers `frac_neff` ≥ 0.4. The quantile-mapping merge (`pf_merge = 1`)
   is an alternative for single-pass runs.
+
+## Share of the resampled particles
+
+Since December 2026 the merges use the share $s\rho$ instead of $\beta\rho$
+([how it works](algorithm.md#the-share-of-the-resampled-particles)). Prior RMSE
+in bgrid (tempered LPF, KDDM, `pf_bin_rho = 0.95`, means of 3 seeds):
+
+| `cutoff` | Earlier share | Default | Change | Seeds |
+|---|---|---|---|---|
+| 0.5 | 1.057 | **0.963** | −8.9% | −7.4, −11.6, −7.5% |
+| 0.35 | 1.044 | 1.011 | −3.1% | −4.5, −6.2, +1.5% |
+
+At `cutoff = 0.5` the model-space errors fall by 14% (surface pressure), 11%
+(temperature) and 9–10% (winds). In Lorenz-96 (10 seeds, tempered LPF;
+± is one standard error) the change is −2.8 ± 1.1% with linear observations
+every step and −2.3 ± 3.3% with squared observations.
+
+- **Retune `cutoff` and `frac_neff` if you tuned them with an earlier version.**
+  In other models the new share leaves less spread. Where the ensemble was
+  already under-dispersive, a shorter `cutoff` was needed to match the earlier
+  results.
+- **It does not remove the cost of many passes.** Two or three passes remain the
+  safest choice.
+- **Extra run time:** about 7% in the bgrid runs above, but much more in a
+  dense network, because every merge needs communication between the tasks. With
+  48,000 observations every 6 hours on 40 tasks, `filter` took 1.5 times as long
+  with tempering and bins, 1.6 times with a single pass and bins, and 2.1 times
+  with a single pass without bins.
 
 ## Cost
 

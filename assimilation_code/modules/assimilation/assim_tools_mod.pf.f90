@@ -178,6 +178,17 @@ character(len=*), parameter :: source = 'assim_tools_mod.pf.f90'
 !                 uniform (to within roundoff); 0.98 restores the earlier rule
 !                 (merges skipped for nearly uniform weights). An ob with no
 !                 tempering left (beta_y = 0) is never resampled or merged.
+!      pf_share_form -> Share of the resampled particles in the merges, before the factor
+!                 of pf_share_shrink. 1 (default): the localization coefficient rho, for
+!                 variables with tempering left (beta > 0; the others are not merged).
+!                 0: rho*beta (before Dec 2026). The resampled particles are drawn from
+!                 tempered weights, so they already carry beta.
+!      pf_share_shrink -> 1 (default): multiply the share by a factor s in [0,1], one per
+!                 merge, the minimum mean-square-error multiple of the change that the
+!                 merge makes to the correlation of the state variables with the ob, given
+!                 its sampling variance (pf_share_factor). No tuning parameter; s -> 1 as
+!                 the ensemble grows. 0: off. pf_share_form = 0 and pf_share_shrink = 0
+!                 give the results from before Dec 2026.
 !      pf_cache_close -> Keep each ob's close-variable lists and localization factors
 !                 across tempering iterations, and its log-weight increments between
 !                 the regularization and update passes (faster; uses memory of about
@@ -240,6 +251,8 @@ integer  :: pf_nmoments                     = 4
 logical  :: pf_recompute_hx                 = .false.
 integer  :: pf_seed                         = 0
 real(r8) :: pf_resample_neff                = 1.0_r8    ! resample (and merge) an ob only if Neff < pf_resample_neff*Ne
+integer  :: pf_share_form                   = 1
+integer  :: pf_share_shrink                 = 1
 logical  :: pf_cache_close                  = .true.
 integer  :: pf_merge                        = 0
 integer  :: pf_qm_moments                   = 2
@@ -309,7 +322,7 @@ namelist / assim_tools_nml / filter_kind, cutoff, sort_obs_inc, &
    pf_kddm, frac_neff, pf_alpha, bw_factor, pf_enkf_hybrid,                &
    min_residual, pf_maxiter, pf_kf_rtps_coeff, pf_nmoments, pf_seed, pf_resample_neff,       &
    pf_cache_close, pf_merge, pf_qm_moments, pf_abs_floors, pf_bin_rho,     &
-   pf_recompute_hx,                                                        &
+   pf_recompute_hx, pf_share_form, pf_share_shrink,                        &
    pf_diag, pf_profile, pf_gather_mb,                                      &
    output_localization_diagnostics, localization_diagnostics_file,         &
    special_localization_obs_types, special_localization_cutoffs,           &
@@ -347,6 +360,9 @@ call check_namelist_read(iunit, io, "assim_tools_nml")
 ! Write the namelist values to the log file
 if (do_nml_file()) write(nmlfileunit, nml=assim_tools_nml)
 if (do_nml_term()) write(     *     , nml=assim_tools_nml)
+
+if (pf_share_form < 0 .or. pf_share_form > 1 .or. pf_share_shrink < 0 .or. pf_share_shrink > 1) &
+   call error_handler(E_ERR, 'assim_tools_init:', 'pf_share_form and pf_share_shrink must be 0 or 1', source)
 
 ! Forcing distributed_mean for single processor.
 ! Note null_win_mod.f90 ignores distibute_mean.
@@ -504,7 +520,11 @@ integer  :: ig, nblk, blk0, blk1, ic
 integer  :: hw0, hw1, aux0, aux1
 ! Last PF iteration, whose merged obs-space ensemble is not used again: its obs-space
 ! merges are skipped (see below)
-logical  :: last_obs_skip
+logical  :: last_iter, last_obs_skip
+! With pf_share_shrink = 1, those merges are kept while the factor still needs an ob's
+! particles: the global number of the ob after which my ob is merged (single ob, or the
+! most central ob of a bin of several; 0 for the other obs of a bin)
+integer, allocatable :: obs_last(:)
 logical  :: skip_bc
 ! seq_batch: the update pass takes the resampling indices from an exchange instead of
 ! a broadcast per ob. The indices this task drew, as columns with keys 2*i - 1 for ob i
@@ -514,6 +534,12 @@ logical  :: seq_batch
 integer  :: nev
 integer,  allocatable :: ev_key(:)
 real(r8), allocatable :: ev_ind(:,:), ind_blk(:,:)
+! Share of the resampled particles (pf_share_shrink = 1): factor of the current merge, its
+! close states and their localization factors, and the number of merges and sum of the factors
+! of this iteration (pf_diag)
+real(r8) :: shr, shr_sum(2)
+integer,  allocatable :: shr_ind(:)
+real(r8), allocatable :: shr_cov(:)
 ! Per-bin close lists and localization factors of the bin merges, kept across the
 ! iterations of this call (use_pf_cache); binc_done: the bin's entry is filled
 type(pf_close_cache_type), allocatable :: binc(:)
@@ -851,6 +877,8 @@ if (use_bins) then
 endif
 
 if (use_pf_cache) allocate(pfc(obs_ens_handle%num_vars))
+if (filter_kind == 9 .and. pf_share_shrink == 1) &
+   allocate(shr_ind(ens_handle%my_num_vars), shr_cov(ens_handle%my_num_vars))
 
 if (pf_profile) tpcall = pf_wtime()
 if (filter_kind == 9) then
@@ -858,6 +886,7 @@ if (filter_kind == 9) then
    allocate(hw_loc(ens_size, my_num_obs), aux_loc(3, my_num_obs), my_obs_i(my_num_obs), &
             hw_blk(ens_size, nblk), aux_blk(3, nblk), by_blk(1, nblk), by_on(obs_ens_handle%num_vars))
    my_obs_i = int(my_obs_indx)
+   allocate(obs_last(my_num_obs))
    if (seq_batch) allocate(ev_key(2*my_num_obs), ev_ind(ens_size, 2*my_num_obs), &
                            ind_blk(ens_size, 2*nblk))
 endif
@@ -869,7 +898,9 @@ ITERATIONS: do iter = 1,maxiter
      tp = 0.0_r8
      tp0 = pf_wtime()
   endif
+  last_iter = .false.
   last_obs_skip = .false.
+  shr_sum = 0.0_r8
 
   ens_init = ens_handle%copies(1:ens_size,:)
   obs_ens_init = obs_ens_handle%copies(1:ens_size,:)
@@ -1330,8 +1361,21 @@ ITERATIONS: do iter = 1,maxiter
    ! Last iteration (no tempering left after it, no EAKF step): the obs-space ensemble
    ! merged in it is not used again (the posterior obs-space values are recomputed from
    ! the updated state), so its obs-space merges are skipped, and with seq_batch also
-   ! the obs-space log-weights, which then only serve those merges (same results)
-   last_obs_skip = (max_res == 0.0_r8 .or. iter == maxiter - 1) .and. .not. pf_enkf_hybrid
+   ! the obs-space log-weights, which then only serve those merges (same results).
+   ! Not with pf_share_shrink = 1, whose factor uses the merged obs-space ensemble.
+   last_iter     = (max_res == 0.0_r8 .or. iter == maxiter - 1) .and. .not. pf_enkf_hybrid
+   last_obs_skip = last_iter .and. pf_share_shrink /= 1
+   if (last_iter) then
+      obs_last = my_obs_i
+      if (use_bins) then
+         do j = 1, my_num_obs
+            if (bin_sz(my_obs_i(j)) == 1) cycle
+            ib = bin_of(my_obs_i(j))
+            obs_last(j) = 0
+            if (bin_med(ib) == my_obs_i(j)) obs_last(j) = bin_lastob(ib)
+         end do
+      endif
+   endif
 
    if (timing(LG_GRN)) call read_timer(t_base(LG_GRN), 'regularization')
    if (pf_profile) tp(4) = pf_wtime() - tp1
@@ -1959,6 +2003,30 @@ ITERATIONS: do iter = 1,maxiter
      ! Resampling indices, computed by the owner of this ob
      indx = nint(pf_indx_r)
 
+     ! Factor on the share of the resampled particles, from the weights used for the
+     ! resampling (the ob's own likelihood included; lhw does not contain it yet)
+     shr = 1.0_r8
+     if (pf_share_shrink == 1 .and. indx(1) /= 0) then
+        shr_ind(1:num_close_states) = close_state_ind(1:num_close_states)
+        if (use_pf_cache) then
+           shr_cov(1:num_close_states) = pfc(i)%state_cov
+        else
+           do j = 1, num_close_states
+              state_index = close_state_ind(j)
+              shr_cov(j) = comp_cov_factor(close_state_dist(j), cutoff_rev, &
+                 base_obs_loc, base_obs_type, my_state_loc(state_index), my_state_kind(state_index))
+              if (adjust_obs_impact) shr_cov(j) = shr_cov(j) * &
+                 obs_impact_table(base_obs_type, my_state_kind(state_index))
+           end do
+        endif
+        d = 0.0_r8
+        if (ens_handle%my_pe == owner) &
+           d = ( lhw(1:ens_size,owners_index) - log(ens_size*hw + logwtmax) ) * beta_y(owners_index)
+        call pf_share_factor(ens_handle, obs_ens_handle, ens_init, obs_ens_init, ens_size, owner, owners_index, &
+                             d, num_close_states, shr_ind, shr_cov, beta, allow_missing_in_state, shr)
+        shr_sum = shr_sum + (/ 1.0_r8, shr /)
+     endif
+
    endif
 
    if (pf_profile) tpc = pf_wtime()
@@ -2048,14 +2116,14 @@ ITERATIONS: do iter = 1,maxiter
                d = ens_init(indx,state_index)
                
                ! Combine newly sampled particles with prior particles
-               ! Beta is included in cov_factor
+               ! (share of the new particles: pf_share)
                if (pf_merge == 1) then
                   call pf_update_qm(ens_handle%copies(1:ens_size,state_index), ens_mean, ens_var, &
-                   increment(1:ens_size), ens_size, beta(state_index) * cov_factor, d, &
+                   increment(1:ens_size), ens_size, pf_share(cov_factor, beta(state_index), shr), d, &
                    ens_init(1:ens_size,state_index), wo, init_ord(1:ens_size,state_index))
                else
                   call pf_update(ens_handle%copies(1:ens_size,state_index), ens_mean, ens_var, &
-                   increment(1:ens_size), ens_size, beta(state_index) * cov_factor, d, &
+                   increment(1:ens_size), ens_size, pf_share(cov_factor, beta(state_index), shr), d, &
                    ens_init(1:ens_size,state_index), wo, pf_nmoments)
                end if
 
@@ -2203,6 +2271,10 @@ ITERATIONS: do iter = 1,maxiter
    OBS_UPDATE: do j = 1, num_close_obs
       if (last_obs_skip .and. seq_batch) exit OBS_UPDATE
       obs_index = close_obs_ind(j)
+      if (last_iter .and. seq_batch) then
+         ! (the resampling indices are known, so nor are its log-weights needed any more)
+         if (obs_last(obs_index) < i) cycle OBS_UPDATE
+      endif
 
       ! The local PF now iterates multiple times over observations, so it still needs 
       ! to update obs-space priors for measurements that are already assimilated.
@@ -2255,6 +2327,9 @@ ITERATIONS: do iter = 1,maxiter
             lhw(1:ens_size,obs_index) = d - minval(d)
            
             if (indx(1) == 0 .or. last_obs_skip) cycle OBS_UPDATE
+            if (last_iter) then
+               if (obs_last(obs_index) <= i) cycle OBS_UPDATE
+            endif
 
             ! Get obs-space weights            
             wo = exp(-lhw(1:ens_size,obs_index)*beta_y(obs_index))
@@ -2277,14 +2352,14 @@ ITERATIONS: do iter = 1,maxiter
                d = obs_ens_init(indx,obs_index)
                
                ! Combine newly sampled particles with prior particles
-               ! Beta is included in cov_factor
+               ! (share of the new particles: pf_share)
                if (pf_merge == 1) then
                   call pf_update_qm(obs_ens_handle%copies(1:ens_size,obs_index), ens_mean, ens_var, &
-                   increment(1:ens_size), ens_size, beta_y(obs_index) * cov_factor, d, &
+                   increment(1:ens_size), ens_size, pf_share(cov_factor, beta_y(obs_index), shr), d, &
                    obs_ens_init(1:ens_size,obs_index), wo, obs_init_ord(1:ens_size,obs_index))
                else
                   call pf_update(obs_ens_handle%copies(1:ens_size,obs_index), ens_mean, ens_var, &
-                   increment(1:ens_size), ens_size, beta_y(obs_index) * cov_factor, d, &
+                   increment(1:ens_size), ens_size, pf_share(cov_factor, beta_y(obs_index), shr), d, &
                    obs_ens_init(1:ens_size,obs_index), wo, pf_nmoments)
                end if
 
@@ -2397,6 +2472,30 @@ ITERATIONS: do iter = 1,maxiter
              endif
           endif
 
+          ! Factor on the share, as for a single ob, from the most central ob
+          shr = 1.0_r8
+          if (pf_share_shrink == 1) then
+             if (use_pf_cache .and. binc_done(ib)) then
+                shr_ind(1:num_close_states) = binc(ib)%state_ind
+                shr_cov(1:num_close_states) = binc(ib)%state_cov
+             else
+                shr_ind(1:num_close_states) = close_state_ind(1:num_close_states)
+                do j = 1, num_close_states
+                   state_index = close_state_ind(j)
+                   shr_cov(j) = comp_cov_factor(close_state_dist(j), bin_cut(ib), &
+                      bin_loc(ib), bin_type(ib), my_state_loc(state_index), my_state_kind(state_index))
+                   if (adjust_obs_impact) shr_cov(j) = shr_cov(j) * &
+                      obs_impact_table(bin_type(ib), my_state_kind(state_index))
+                end do
+             endif
+             call get_var_owner_index(ens_handle, int(ibm,i8), owner, owners_index)
+             d = 0.0_r8
+             if (ens_handle%my_pe == owner) d = lhw(1:ens_size,owners_index) * beta_y(owners_index)
+             call pf_share_factor(ens_handle, obs_ens_handle, ens_init, obs_ens_init, ens_size, owner, owners_index, &
+                                  d, num_close_states, shr_ind, shr_cov, beta, allow_missing_in_state, shr)
+             shr_sum = shr_sum + (/ 1.0_r8, shr /)
+          endif
+
           BIN_STATE: do j = 1, num_close_states
              if (use_pf_cache .and. binc_done(ib)) then
                 state_index = binc(ib)%state_ind(j)
@@ -2433,11 +2532,11 @@ ITERATIONS: do iter = 1,maxiter
              d = ens_init(indx,state_index)
              if (pf_merge == 1) then
                 call pf_update_qm(ens_handle%copies(1:ens_size,state_index), ens_mean, ens_var, &
-                 increment(1:ens_size), ens_size, beta(state_index) * cov_factor, d, &
+                 increment(1:ens_size), ens_size, pf_share(cov_factor, beta(state_index), shr), d, &
                  ens_init(1:ens_size,state_index), wo, init_ord(1:ens_size,state_index))
              else
                 call pf_update(ens_handle%copies(1:ens_size,state_index), ens_mean, ens_var, &
-                 increment(1:ens_size), ens_size, beta(state_index) * cov_factor, d, &
+                 increment(1:ens_size), ens_size, pf_share(cov_factor, beta(state_index), shr), d, &
                  ens_init(1:ens_size,state_index), wo, pf_nmoments)
              end if
              if (.not. inflate_only) ens_handle%copies(1:ens_size, state_index) = &
@@ -2474,6 +2573,9 @@ ITERATIONS: do iter = 1,maxiter
                    binc(ib)%obs_cov(j) = cov_factor
                 endif
              endif
+             if (last_iter) then
+                if (obs_last(obs_index) <= i) cycle BIN_OBS
+             endif
              if (any(obs_ens_handle%copies(1:ens_size, obs_index) == MISSING_R8)) cycle BIN_OBS
              if ( cov_factor*beta_y(obs_index) <= small ) cycle BIN_OBS
              if ( maxval( obs_ens_handle%copies(1:ens_size, obs_index)) == &
@@ -2493,11 +2595,11 @@ ITERATIONS: do iter = 1,maxiter
              d = obs_ens_init(indx,obs_index)
              if (pf_merge == 1) then
                 call pf_update_qm(obs_ens_handle%copies(1:ens_size,obs_index), ens_mean, ens_var, &
-                 increment(1:ens_size), ens_size, beta_y(obs_index) * cov_factor, d, &
+                 increment(1:ens_size), ens_size, pf_share(cov_factor, beta_y(obs_index), shr), d, &
                  obs_ens_init(1:ens_size,obs_index), wo, obs_init_ord(1:ens_size,obs_index))
              else
                 call pf_update(obs_ens_handle%copies(1:ens_size,obs_index), ens_mean, ens_var, &
-                 increment(1:ens_size), ens_size, beta_y(obs_index) * cov_factor, d, &
+                 increment(1:ens_size), ens_size, pf_share(cov_factor, beta_y(obs_index), shr), d, &
                  obs_ens_init(1:ens_size,obs_index), wo, pf_nmoments)
              end if
              if (.not. inflate_only) obs_ens_handle%copies(1:ens_size, obs_index) = &
@@ -2522,6 +2624,12 @@ ITERATIONS: do iter = 1,maxiter
    endif
 
 end do SEQUENTIAL_OBS
+
+if (filter_kind == 9 .and. pf_diag .and. pf_share_shrink == 1 .and. my_task_id() == 0) then
+   write(msgstring, '(A,I3,A,I9,A,F7.4)') 'PFDIAG share iter ', iter, ' merges ', nint(shr_sum(1)), &
+      ' mean factor s ', shr_sum(2)/max(shr_sum(1), 1.0_r8)
+   call error_handler(E_MSG, 'filter_assim', msgstring)
+endif
 
 if (pf_profile) then
    tp(5) = pf_wtime() - tp1
@@ -2556,8 +2664,8 @@ if (filter_kind == 9 .and. pf_kddm > 0 ) then
 
    do i = 1,obs_ens_handle%my_num_vars
 
-     ! (not at the last iteration, last_obs_skip)
-     if (last_obs_skip) exit
+     ! (not at the last iteration)
+     if (last_iter) exit
 
      ! Update only when posterior ensemble is outside span of prior ensemble
      if ( maxval(obs_ens_handle%copies(1:ens_size, i)) > maxval(obs_ens_init(1:ens_size, i) ) .or. & 
@@ -3901,6 +4009,170 @@ where (.not. (abs(xa) <= huge(xa))) xa = ens_s
 incr = xa - ens
 
 end subroutine pf_update_qm
+
+
+!------------------------------------------------------------------------
+! Merge coefficient (share of the resampled particles) of one variable with
+! tempering left (beta > 0; the callers skip the others): rho or rho*beta
+! (pf_share_form), times the factor s of the merge (1 with pf_share_shrink = 0).
+
+function pf_share(rho, beta, s)
+
+real(r8), intent(in) :: rho, beta, s
+real(r8)             :: pf_share
+
+if (pf_share_form == 1) then
+   pf_share = rho
+else
+   pf_share = beta * rho
+end if
+if (pf_share_shrink == 1) pf_share = pf_share * s
+
+end function pf_share
+
+
+!------------------------------------------------------------------------
+! Factor s on the share of the resampled particles for the merge at one ob (or
+! bin): minimum mean-square-error multiple of the change of the correlation of
+! the merged state variables with the ob (pf_dep_row), pooled with weights rho
+! over all state variables the merge touches, on all tasks. Every task calls
+! it: the owner sends the ob's weights and its particles (start of the
+! iteration and current). The sums are fixed-point integers, so s does not
+! depend on how the state is distributed over the tasks.
+
+subroutine pf_share_factor(ens_handle, obs_ens_handle, ens_init, obs_ens_init, ens_size, owner, owners_index, &
+                           lws, nclose, ind, cov, beta, allow_missing, s)
+
+type(ensemble_type), intent(in)  :: ens_handle, obs_ens_handle
+integer,  intent(in)  :: ens_size, owner, owners_index, nclose
+real(r8), intent(in)  :: ens_init(:,:), obs_ens_init(:,:)  ! particles at the start of the iteration
+real(r8), intent(in)  :: lws(ens_size)   ! owner: tempered -log() weights of the ob
+integer,  intent(in)  :: ind(:)          ! close state variables of this task
+real(r8), intent(in)  :: cov(:), beta(:) ! their localization factors; tempering coefficients
+logical,  intent(in)  :: allow_missing
+real(r8), intent(out) :: s
+
+real(r8), parameter :: fix = 2.0_r8**36  ! |terms| <= 4: exact sums of up to 3e7 of them
+real(r8)    :: w(ens_size), yo(ens_size), yc(ens_size), uo(ens_size), uc(ens_size), eq(ens_size)
+real(r8)    :: d, tau2
+integer(i8) :: acc(2), accg(2)
+integer     :: j, k
+logical     :: ok1, ok2
+
+s = 1.0_r8
+
+if (ens_handle%my_pe == owner) then
+   w  = exp(-(lws - minval(lws)))
+   w  = w / sum(w)
+   yo = obs_ens_init(1:ens_size, owners_index)
+   yc = obs_ens_handle%copies(1:ens_size, owners_index)
+   call broadcast_send(map_pe_to_task(ens_handle, owner), w, yo, yc)
+else
+   call broadcast_recv(map_pe_to_task(ens_handle, owner), w, yo, yc)
+endif
+
+eq = 1.0_r8 / real(ens_size, r8)
+call pf_wstd(yo, w, ens_size, uo, ok1)
+call pf_wstd(yc, eq, ens_size, uc, ok2)
+! No spread in the ob's particles: no dependence to change (same on all tasks)
+if (.not. (ok1 .and. ok2)) return
+
+acc = 0_i8
+do j = 1, nclose
+   k = ind(j)
+   if (cov(j)*beta(k) <= small) cycle
+   if (allow_missing) then
+      if (any(ens_handle%copies(1:ens_size, k) == MISSING_R8)) cycle
+   endif
+   call pf_dep_row(ens_init(1:ens_size,k), ens_handle%copies(1:ens_size,k), w, uo, uc, ens_size, d, tau2, ok1)
+   if (.not. ok1) cycle
+   acc(1) = acc(1) + nint(fix*cov(j)*(d*d - min(tau2, 4.0_r8)), i8)
+   acc(2) = acc(2) + nint(fix*cov(j)*d*d, i8)
+end do
+call sum_across_tasks(acc(1), accg(1))
+call sum_across_tasks(acc(2), accg(2))
+call pf_shrink_ratio(real(accg(1), r8), real(accg(2), r8), s)
+
+end subroutine pf_share_factor
+
+
+subroutine pf_wstd(x, w, ens_size, u, ok)
+!------------------------------------------------------------------------
+! Standardize x with the normalized weights w (weighted mean 0, variance 1).
+! ok = .false. if x has no spread relative to its scale.
+!------------------------------------------------------------------------
+integer,  intent(in)  :: ens_size
+real(r8), intent(in)  :: x(ens_size), w(ens_size)
+real(r8), intent(out) :: u(ens_size)
+logical,  intent(out) :: ok
+real(r8) :: m, v
+
+m  = sum(w*x)
+u  = x - m
+v  = sqrt(sum(w*u*u))
+ok = v > 1.0e-12_r8*max(abs(m), tiny(1.0_r8))
+if (ok) u = u/v
+
+end subroutine pf_wstd
+
+subroutine pf_dep_row(xo, xc, w, uo, uc, ens_size, d, tau2, ok)
+!------------------------------------------------------------------------
+! Change of the dependence (correlation) of one variable on the ob being
+! merged, and its sampling variance (DAPyr MISC.lpf_share_factor):
+!   d    = r_post - r_prior: correlation of the particles at the start of the
+!          pass with the ob's weights w, minus that of the current particles
+!   tau2 = Var(d) by the delta method for the difference on the same
+!          particles, sum_n (w_n psi_post,n - psi_prior,n/Ne)^2, with psi the
+!          influence function of a correlation, u v - r (u^2 + v^2)/2
+! ok = .false. for a variable without spread and for |r| >= .999 (the ob itself).
+!------------------------------------------------------------------------
+integer,  intent(in)  :: ens_size
+real(r8), intent(in)  :: xo(ens_size)   ! variable, particles at the start of the pass
+real(r8), intent(in)  :: xc(ens_size)   ! variable, current particles
+real(r8), intent(in)  :: w(ens_size)    ! normalized weights of the ob
+real(r8), intent(in)  :: uo(ens_size)   ! ob, start of the pass, standardized with w
+real(r8), intent(in)  :: uc(ens_size)   ! ob, current, standardized with equal weights
+real(r8), intent(out) :: d, tau2
+logical,  intent(out) :: ok
+real(r8) :: a(ens_size), b(ens_size), eq(ens_size), rp, rq
+
+d = 0.0_r8; tau2 = 0.0_r8
+eq = 1.0_r8/real(ens_size, r8)
+
+call pf_wstd(xo, w, ens_size, a, ok)
+if (.not. ok) return
+rp = sum(w*a*uo)
+
+call pf_wstd(xc, eq, ens_size, b, ok)
+if (.not. ok) return
+rq = sum(eq*b*uc)
+
+ok = .false.
+
+if (.not. (abs(rp) < 0.999_r8 .and. abs(rq) < 0.999_r8)) return
+
+d    = rp - rq
+tau2 = sum(( w*(a*uo - 0.5_r8*rp*(a*a + uo*uo)) - eq*(b*uc - 0.5_r8*rq*(b*b + uc*uc)) )**2)
+ok = .true.
+
+end subroutine pf_dep_row
+
+subroutine pf_shrink_ratio(num, den, s)
+!------------------------------------------------------------------------
+! Minimum mean-square-error multiple of the change of dependence from the
+! sums over the variables merged at an ob: num = sum rho (d^2 - tau2),
+! den = sum rho d^2 (positive-part estimate of d_true^2/(d_true^2 + tau2)). -> 1 as Ne -> inf.
+!------------------------------------------------------------------------
+real(r8), intent(in)  :: num, den
+real(r8), intent(out) :: s
+
+s = 1.0_r8
+if (den > 0.0_r8) s = max(num, 0.0_r8)/den
+if (.not. (abs(s) <= 1.0_r8)) s = 1.0_r8   ! not finite
+
+end subroutine pf_shrink_ratio
+
+
 
 !------------------------------------------------------------------------
 
